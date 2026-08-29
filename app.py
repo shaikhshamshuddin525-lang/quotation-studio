@@ -9,7 +9,7 @@ import streamlit as st
 # ----------------- STREAMLIT UI SETUP -----------------
 st.set_page_config(page_title="Lifeguard Quotation Studio", layout="wide")
 
-# Center web header logo
+# Center web header logo on the Streamlit webpage
 web_logo_file = None
 for candidate in ["web_logo.png", "logo2.png", "header_logo.png", "logo.png"]:
     if os.path.exists(candidate):
@@ -24,24 +24,38 @@ if web_logo_file:
 else:
     st.title("Lifeguard Transit Solutions")
 
-# ----------------- ONLY REPLACE POLICYBOSS LOGO -----------------
-def replace_broker_logo_only(pdf_bytes, logo_path="logo.png"):
+# ----------------- LOGO REPLACEMENT & FOOTER LOGO STAMP -----------------
+def brand_quotation_pdf(pdf_bytes, logo_path="logo.png", footer_logo_path="logo2.png"):
     """
-    Keeps 100% of the original PDF layout, tables, and text intact.
-    Only replaces the PolicyBoss / Landmark logo area with your logo.
+    Replaces the PolicyBoss logo with logo.png,
+    and stamps logo2.png centered in the footer area at the exact same size as logo 1.
     """
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     page = doc[0]
+    width, height = page.rect.width, page.rect.height
 
-    # Mask only the PolicyBoss logo bounding box (left side below metadata)
-    # Coordinates: x0=14, y0=70, x1=340, y1=145
-    logo_rect = fitz.Rect(14, 70, 340, 145)
+    # 1. Header Logo (logo.png) - Dimensions: width=226, height=66
+    logo_rect = fitz.Rect(14, 106, 240, 172)
     page.draw_rect(logo_rect, color=(1, 1, 1), fill=(1, 1, 1), width=0)
 
     if os.path.exists(logo_path):
         page.insert_image(logo_rect, filename=logo_path, keep_proportion=True)
 
-    # Read vehicle name strictly for naming download file
+    # 2. Centered Footer Logo (logo2.png) - Exactly matching logo 1 size (226 x 66)
+    footer_logo_target = footer_logo_path if os.path.exists(footer_logo_path) else logo_path
+    if os.path.exists(footer_logo_target):
+        exact_logo_w = 226
+        exact_logo_h = 66
+        footer_x0 = (width - exact_logo_w) / 2
+        footer_y0 = height - 116
+        footer_x1 = footer_x0 + exact_logo_w
+        footer_y1 = footer_y0 + exact_logo_h
+
+        footer_rect = fitz.Rect(footer_x0, footer_y0, footer_x1, footer_y1)
+        page.draw_rect(footer_rect, color=(1, 1, 1), fill=(1, 1, 1), width=0)
+        page.insert_image(footer_rect, filename=footer_logo_target, keep_proportion=True)
+
+    # Read vehicle name strictly for dynamic file naming
     full_text = page.get_text("text")
     model_name = "Vehicle_Quotation"
     m_model = re.search(r'Make\s*Model\s*[:\-\s]*([^|\n\r]+?)(?=\s*\||\s*Fuel|\s*\n|$)', full_text, re.I)
@@ -59,12 +73,14 @@ def replace_broker_logo_only(pdf_bytes, logo_path="logo.png"):
 uploaded_pdf = st.file_uploader("Upload Broker Quotation PDF (PolicyBoss / Landmark)", type=["pdf"])
 
 if uploaded_pdf:
-    with st.spinner("Applying your logo..."):
-        model_name, branded_pdf_bytes = replace_broker_logo_only(
-            uploaded_pdf.getvalue(), logo_path="logo.png"
+    with st.spinner("Applying matching logos to quotation..."):
+        model_name, branded_pdf_bytes = brand_quotation_pdf(
+            uploaded_pdf.getvalue(),
+            logo_path="logo.png",
+            footer_logo_path="logo2.png"
         )
 
-    st.success("✅ PolicyBoss logo replaced with your logo! All original details kept as-is.")
+    st.success("✅ Quotation branded successfully with identical logo dimensions!")
 
     # Dynamic filename
     safe_model = re.sub(r'[^A-Za-z0-9]+', '_', model_name).strip('_')
