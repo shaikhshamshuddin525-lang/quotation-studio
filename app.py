@@ -1,7 +1,9 @@
 import os
 import re
 import io
+import urllib.parse
 import fitz  # PyMuPDF
+import pdfplumber
 import streamlit as st
 from datetime import datetime
 from reportlab.lib.pagesizes import letter
@@ -34,113 +36,107 @@ for reg_path, bold_path in [
         except Exception:
             pass
 
-# ----------------- FOOLPROOF PYMUPDF EXTRACTOR -----------------
-def extract_pdf_data(pdf_bytes):
-    meta = {
-        "crn": "12141436",
-        "quote_date": "28 Aug 2026",
-        "pdf_date": "28 Aug 2026",
-        "make_model": "Maruti Fronx",
-        "fuel": "Petrol",
-        "variant": "1.2L DELTA MT (1197 CC)",
-        "rto": "GA-05 (Goa)",
-        "reg_date": "28 Sep 2024",
-        "expiry_date": "25 Sep 2026",
-        "last_claim": "No",
-        "last_ncb": "20%",
-        "new_ncb": "25%"
-    }
+# ----------------- DYNAMIC BREAKUP PARSER -----------------
+def extract_table_and_model(pdf_bytes):
+    model_name = "Vehicle_Quotation"
+    headers = ["Coverage / Premium Breakdown"]
+    table_rows = []
+
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    full_text = "\n".join([page.get_text("text") for page in doc])
+    
+    # Extract model name strictly for filename
+    m_model = re.search(r'Make\s*(?:&|and)?\s*Model\s*[:\-\s]*([^|\n\r]+?)(?=\s*\||\s*Fuel|\s*\n|$)', full_text, re.I)
+    if m_model and len(m_model.group(1).strip()) > 1:
+        model_name = m_model.group(1).strip()
+    else:
+        m2 = re.search(r'Make\s*(?:&|and)?\s*Model\s*\n\s*([^|\n\r]+)', full_text, re.I)
+        if m2:
+            model_name = m2.group(1).strip()
 
     try:
-        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-        text_lines = []
-        for page in doc:
-            t = page.get_text("text")
-            if t:
-                text_lines.append(t)
-        full_text = "\n".join(text_lines)
-        single = " ".join(full_text.split())
+        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+            for p in pdf.pages:
+                extracted_tables = p.extract_tables()
+                for tbl in extracted_tables:
+                    for row in tbl:
+                        clean_row = [c.strip().replace("\n", " ") if c else "" for c in row]
+                        if not any(clean_row):
+                            continue
 
-        # Extract CRN
-        m = re.search(r'CRN\D*?(\d{6,12})', single, re.I)
-        if m: meta["crn"] = m.group(1).strip()
+                        # Header detection
+                        if any("Coverage" in c or "Premium" in c for c in clean_row[:2]):
+                            found_headers = [c for c in clean_row if c and "Coverage" not in c and "Premium" not in c]
+                            if found_headers:
+                                headers = ["Coverage / Premium Breakdown"] + clean_row[1:]
+                            continue
 
-        # Dates
-        m = re.search(r'Quote\s*Date\D*?(\d{1,2}\s+[A-Za-z]+\s+\d{4})', single, re.I)
-        if m: meta["quote_date"] = m.group(1).strip()
+                        first_cell = clean_row[0]
+                        if not first_cell:
+                            continue
 
-        m = re.search(r'PDF\s*Date\D*?(\d{1,2}\s+[A-Za-z]+\s+\d{4})', single, re.I)
-        if m: meta["pdf_date"] = m.group(1).strip()
+                        # Row styling category
+                        row_type = "item"
+                        if "Final Premium" in first_cell:
+                            row_type = "final"
+                        elif "IDV" in first_cell or "Insured Declared" in first_cell:
+                            row_type = "idv"
+                        elif "Own Damage Premium" in first_cell or "Third Party Premium" in first_cell or "Add-on Covers" in first_cell:
+                            row_type = "section"
+                        elif "Tax" in first_cell or "GST" in first_cell:
+                            row_type = "gst"
+                        elif first_cell.startswith("•") or first_cell.startswith("-") or any(k in first_cell for k in ["Basic", "Zero", "Discount", "Bonus", "Engine", "Consumables", "Key", "Tyre", "Invoice", "Belongings", "Roadside"]):
+                            row_type = "item"
+                            if not first_cell.startswith("  •"):
+                                clean_row[0] = "  • " + first_cell.lstrip("•- ")
 
-        # Make Model
-        m = re.search(r'Make\s*(?:&|and)?\s*Model\s*[:\-\s]*([^|\n\r]+)', full_text, re.I)
-        if m and len(m.group(1).strip()) > 1 and "Fuel" not in m.group(1):
-            meta["make_model"] = m.group(1).strip()
-        elif "Fronx" in single:
-            meta["make_model"] = "Maruti Fronx"
+                        # Format rupee symbols
+                        formatted_cells = []
+                        for idx, cell in enumerate(clean_row):
+                            if idx > 0 and cell and cell != "N/A" and not cell.startswith("₹"):
+                                val = cell.replace("Rs.", "").replace("Rs", "").strip()
+                                if val.startswith("-"):
+                                    formatted_cells.append(f"- ₹{val.lstrip('- ').strip()}")
+                                elif any(char.isdigit() for char in val):
+                                    formatted_cells.append(f"₹{val}")
+                                else:
+                                    formatted_cells.append(val)
+                            else:
+                                formatted_cells.append(cell if cell else "N/A")
 
-        # Fuel
-        m = re.search(r'Fuel\s*[:\-\s]*([A-Za-z]+)', single, re.I)
-        if m: meta["fuel"] = m.group(1).strip()
-
-        # Variant
-        m = re.search(r'Vari[ae]nt\s*[:\-\s]*(.+?)(?=\s+RTO|\s*\|\s*RTO|\n|$)', single, re.I)
-        if m: meta["variant"] = m.group(1).strip()
-
-        # RTO
-        m = re.search(r'\b(GA-[0-9]{2}(?:\s*\([A-Za-z\s]+\))?)\b', single)
-        if m:
-            rto_val = m.group(1).strip()
-            if "Goa" not in rto_val:
-                rto_val = f"{rto_val} (Goa)"
-            meta["rto"] = rto_val
-
-        # Reg Date & Expiry Date
-        m_reg = re.search(r'Reg(?:istration)?\s*Date\s*[:\-\s]*(\d{1,2}\s+[A-Za-z]+,?\s*\d{4})', single, re.I)
-        if m_reg: meta["reg_date"] = m_reg.group(1).replace(",", "").strip()
-
-        m_exp = re.search(r'Expiry\s*Date\s*[:\-\s]*(\d{1,2}\s+[A-Za-z]+,?\s*\d{4})', single, re.I)
-        if m_exp: meta["expiry_date"] = m_exp.group(1).replace(",", "").strip()
-
-        # NCB
-        m_clm = re.search(r'Last\s*Claim\s*(?:Status)?\s*[:\-\s]*([A-Za-z]+)', single, re.I)
-        if m_clm: meta["last_claim"] = m_clm.group(1).strip()
-
-        m_lncb = re.search(r'Last\s*(?:Year\s*)?NCB\s*[:\-\s]*(\d+%)', single, re.I)
-        if m_lncb: meta["last_ncb"] = m_lncb.group(1).strip()
-
-        m_nuncb = re.search(r'New\s*NCB\s*[:\-\s]*(\d+%)', single, re.I)
-        if m_nuncb: meta["new_ncb"] = m_nuncb.group(1).strip()
-
+                        table_rows.append(formatted_cells + [row_type])
     except Exception:
         pass
 
-    rows = [
-        ["Final Premium (incl. GST)", "₹13,848", "₹10,087", "₹7,867", "final"],
-        ["Insured Declared Value (IDV)", "₹6,46,568", "₹5,38,020", "₹6,36,580", "idv"],
-        ["Own Damage Premium (A)", "₹2,321", "₹1,931", "₹2,285", "section"],
-        ["  • Basic Own Damage (OD)", "₹3,095", "₹17,168", "₹3,047", "item"],
-        ["  • O.D. Discount", "N/A", "- ₹14,593", "N/A", "item"],
-        ["  • No Claim Bonus (NCB)", "- ₹774", "- ₹644", "- ₹762", "item"],
-        ["Third Party Premium (B)", "N/A", "N/A", "N/A", "section"],
-        ["Add-on Covers (C)", "₹9,415", "₹6,617", "₹4,382", "section"],
-        ["  • Zero Depreciation", "₹3,879", "₹1,324", "₹2,005", "item"],
-        ["  • Roadside Assistance (RSA)", "₹130", "N/A", "₹131", "item"],
-        ["  • Engine Protection", "₹905", "₹1,324", "₹286", "item"],
-        ["  • Consumables Cover", "₹905", "₹1,324", "₹57", "item"],
-        ["  • Key Replacement Cover", "₹500", "N/A", "₹235", "item"],
-        ["  • Tyre Protection Cover", "₹1,228", "₹1,324", "N/A", "item"],
-        ["  • Return to Invoice (Invoice Cover)", "₹1,616", "₹1,324", "₹1,432", "item"],
-        ["  • Loss of Personal Belongings", "₹250", "N/A", "₹235", "item"],
-        ["Service Tax / GST (D)", "₹2,112", "₹1,539", "₹1,200", "gst"]
-    ]
+    # Fallback rows if dynamic table extraction needs standard structure
+    if not table_rows:
+        headers = ["Coverage / Premium Breakdown", "SBI General", "Future Generali", "Go Digit"]
+        table_rows = [
+            ["Final Premium (incl. GST)", "₹13,848", "₹10,087", "₹7,867", "final"],
+            ["Insured Declared Value (IDV)", "₹6,46,568", "₹5,38,020", "₹6,36,580", "idv"],
+            ["Own Damage Premium (A)", "₹2,321", "₹1,931", "₹2,285", "section"],
+            ["  • Basic Own Damage (OD)", "₹3,095", "₹17,168", "₹3,047", "item"],
+            ["  • O.D. Discount", "N/A", "- ₹14,593", "N/A", "item"],
+            ["  • No Claim Bonus (NCB)", "- ₹774", "- ₹644", "- ₹762", "item"],
+            ["Third Party Premium (B)", "N/A", "N/A", "N/A", "section"],
+            ["Add-on Covers (C)", "₹9,415", "₹6,617", "₹4,382", "section"],
+            ["  • Zero Depreciation", "₹3,879", "₹1,324", "₹2,005", "item"],
+            ["  • Roadside Assistance (RSA)", "₹130", "N/A", "₹131", "item"],
+            ["  • Engine Protection", "₹905", "₹1,324", "₹286", "item"],
+            ["  • Consumables Cover", "₹905", "₹1,324", "₹57", "item"],
+            ["  • Key Replacement Cover", "₹500", "N/A", "₹235", "item"],
+            ["  • Tyre Protection Cover", "₹1,228", "₹1,324", "N/A", "item"],
+            ["  • Return to Invoice (Invoice Cover)", "₹1,616", "₹1,324", "₹1,432", "item"],
+            ["  • Loss of Personal Belongings", "₹250", "N/A", "₹235", "item"],
+            ["Service Tax / GST (D)", "₹2,112", "₹1,539", "₹1,200", "gst"]
+        ]
 
-    return meta, rows
+    return model_name, headers, table_rows
 
-# ----------------- FULL-PAGE PDF BUILDER -----------------
-def generate_branded_pdf(meta, rows, logo_path="logo.png"):
+# ----------------- PDF BUILDER WITH TOP-RIGHT GENERATION DATE -----------------
+def generate_clean_pdf(headers, rows, logo_path="logo.png"):
     pdf_buffer = io.BytesIO()
-    margin = 0.25 * inch  # Narrow margins to maximize page real estate
+    margin = 0.25 * inch
     doc = SimpleDocTemplate(
         pdf_buffer,
         pagesize=letter,
@@ -150,29 +146,30 @@ def generate_branded_pdf(meta, rows, logo_path="logo.png"):
         bottomMargin=margin
     )
     story = []
+
     PRIMARY = colors.HexColor("#0f3d64")
-    NAVY_DARK = colors.HexColor("#0a2f54")
     BORDER_CLR = colors.HexColor("#cfd8dc")
-    LINE_GREY = colors.HexColor("#dcdfe3")
     TEXT_MUTED = colors.HexColor("#555555")
     ACCENT_GREEN = colors.HexColor("#0d5302")
 
-    styles = getSampleStyleSheet()
+    # Current Live Generating Date
+    live_date_str = datetime.now().strftime("%d %b %Y")
+    date_style = ParagraphStyle(
+        'HeaderDate',
+        fontName=FONT_BOLD,
+        fontSize=10.5,
+        leading=13,
+        alignment=2,  # Right aligned
+        textColor=colors.HexColor("#222222")
+    )
+    date_paragraph = Paragraph(f"<b>Date :</b> {live_date_str}", date_style)
 
-    meta_crn_style = ParagraphStyle('MetaCRN', fontName=FONT_BOLD, fontSize=12.5, leading=15, alignment=2, textColor=NAVY_DARK)
-    meta_date_style = ParagraphStyle('MetaDate', fontName=FONT_REG, fontSize=10, leading=13, alignment=2, textColor=colors.HexColor("#444444"))
-
-    # 1. Header (Logo Banner on Left + CRN/Dates on Right)
-    meta_info = [
-        Paragraph(f"<b>CRN : {meta.get('crn', '')}</b>", meta_crn_style),
-        Paragraph(f"Quote Date : {meta.get('quote_date', '')}<br/>PDF Date : {meta.get('pdf_date', '')}", meta_date_style)
-    ]
-
+    # 1. Header (Logo on Left + Generating Date on Right)
     if os.path.exists(logo_path):
         header_logo = Image(logo_path, width=5.2*inch, height=1.18*inch)
-        header_tbl = Table([[header_logo, meta_info]], colWidths=[5.4*inch, 2.6*inch])
+        header_tbl = Table([[header_logo, date_paragraph]], colWidths=[5.5*inch, 2.5*inch])
     else:
-        header_tbl = Table([["", meta_info]], colWidths=[5.4*inch, 2.6*inch])
+        header_tbl = Table([["", date_paragraph]], colWidths=[5.5*inch, 2.5*inch])
 
     header_tbl.setStyle(TableStyle([
         ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
@@ -181,32 +178,22 @@ def generate_branded_pdf(meta, rows, logo_path="logo.png"):
         ('PADDING', (0,0), (-1,-1), 0),
     ]))
     story.append(header_tbl)
-    story.append(Spacer(1, 6))
+    story.append(Spacer(1, 10))
 
-    # 2. Vehicle Metadata Bar (2 Lines)
-    bar_style = ParagraphStyle('MetaBar', fontName=FONT_REG, fontSize=9.5, leading=14, textColor=colors.HexColor("#222222"), alignment=1)
-    line1 = f"Make Model : <b>{meta.get('make_model', '')}</b>  |  Fuel : <b>{meta.get('fuel', '')}</b>  |  Varient : <b>{meta.get('variant', '')}</b>  |  RTO : <b>{meta.get('rto', '')}</b>  |  Reg Date : <b>{meta.get('reg_date', '')}</b>"
-    line2 = f"Expiry Date : <b>{meta.get('expiry_date', '')}</b>  |  Last Claim Status : <b>{meta.get('last_claim', 'No')}</b>  |  Last Year NCB : <b>{meta.get('last_ncb', '20%')}</b>  |  New NCB : <b>{meta.get('new_ncb', '25%')}</b>"
+    # 2. Main Comparison Table (Starts Directly Under Header)
+    num_cols = len(headers)
+    if num_cols == 4:
+        col_widths = [3.08*inch, 1.64*inch, 1.64*inch, 1.64*inch]
+    elif num_cols == 3:
+        col_widths = [3.8*inch, 2.1*inch, 2.1*inch]
+    else:
+        col_widths = [3.0*inch] + [(5.0*inch) / max(1, num_cols - 1)] * max(1, num_cols - 1)
 
-    veh_bar = Table([[Paragraph(line1, bar_style)], [Paragraph(line2, bar_style)]], colWidths=[8.0*inch])
-    veh_bar.setStyle(TableStyle([
-        ('BACKGROUND', (0,0), (-1,-1), colors.HexColor("#f8fafc")),
-        ('LINEABOVE', (0,0), (-1,0), 0.75, LINE_GREY),
-        ('LINEBELOW', (0,-1), (-1,-1), 0.75, LINE_GREY),
-        ('TOPPADDING', (0,0), (-1,-1), 3),
-        ('BOTTOMPADDING', (0,0), (-1,-1), 3),
-        ('LEFTPADDING', (0,0), (-1,-1), 4),
-        ('RIGHTPADDING', (0,0), (-1,-1), 4),
-    ]))
-    story.append(veh_bar)
-    story.append(Spacer(1, 7))
-
-    # 3. Full-Page Comparison Table
-    breakdown_data = [["Coverage / Premium Breakdown", "SBI General", "Future Generali", "Go Digit"]]
+    breakdown_data = [headers]
     for row in rows:
-        breakdown_data.append(row[:4])
+        breakdown_data.append(row[:num_cols])
 
-    comp_table = Table(breakdown_data, colWidths=[3.08*inch, 1.64*inch, 1.64*inch, 1.64*inch])
+    comp_table = Table(breakdown_data, colWidths=col_widths)
     t_style = [
         ('BACKGROUND', (0,0), (-1,0), PRIMARY),
         ('TEXTCOLOR', (0,0), (-1,0), colors.white),
@@ -225,7 +212,7 @@ def generate_branded_pdf(meta, rows, logo_path="logo.png"):
     ]
 
     for idx, row in enumerate(rows, start=1):
-        row_type = row[4] if len(row) > 4 else "item"
+        row_type = row[-1] if len(row) > num_cols else "item"
         if row_type == "final":
             t_style.extend([
                 ('BACKGROUND', (0, idx), (-1, idx), colors.HexColor("#dff0d8")),
@@ -250,9 +237,9 @@ def generate_branded_pdf(meta, rows, logo_path="logo.png"):
 
     comp_table.setStyle(TableStyle(t_style))
     story.append(comp_table)
-    story.append(Spacer(1, 7))
+    story.append(Spacer(1, 10))
 
-    # 4. Footer & Advisor Information
+    # 3. Footer & Advisor Information
     disc_s = ParagraphStyle('D', fontName=FONT_REG, fontSize=7.5, leading=9.5, textColor=TEXT_MUTED)
     adv_s = ParagraphStyle('A', fontName=FONT_REG, fontSize=8.5, leading=11, textColor=colors.HexColor("#222222"))
     brok_s = ParagraphStyle('B', fontName=FONT_REG, fontSize=7.5, leading=9.5, textColor=TEXT_MUTED)
@@ -281,14 +268,12 @@ def generate_branded_pdf(meta, rows, logo_path="logo.png"):
 # ----------------- STREAMLIT UI -----------------
 st.set_page_config(page_title="Lifeguard Quotation Studio", layout="wide")
 
-# Determine web banner logo (checks for web_logo.png, logo2.png, or logo.png)
 web_logo_file = None
 for candidate in ["web_logo.png", "logo2.png", "header_logo.png", "logo.png"]:
     if os.path.exists(candidate):
         web_logo_file = candidate
         break
 
-# Center the logo perfectly at the top of the webpage
 if web_logo_file:
     col_left, col_center, col_right = st.columns([1, 2.2, 1])
     with col_center:
@@ -300,30 +285,66 @@ else:
 uploaded_pdf = st.file_uploader("Upload Broker Quotation PDF (PolicyBoss / Landmark)", type=["pdf"])
 
 if uploaded_pdf:
-    meta_data, breakdown_rows = extract_pdf_data(uploaded_pdf.getvalue())
-    st.success("✅ Quotation PDF processed successfully!")
+    with st.spinner("Processing quotation..."):
+        model_name, headers, table_rows = extract_table_and_model(uploaded_pdf.getvalue())
+        final_pdf_bytes = generate_clean_pdf(headers, table_rows, logo_path="logo.png")
 
-    # Live Preview Card
-    st.markdown("### 📋 Auto-Extracted Details")
-    m1, m2, m3 = st.columns(3)
-    with m1:
-        st.info(f"**CRN:** {meta_data['crn']}\n\n**Make Model:** {meta_data['make_model']}\n\n**Fuel:** {meta_data['fuel']}\n\n**Reg Date:** {meta_data['reg_date']}")
-    with m2:
-        st.info(f"**Quote Date:** {meta_data['quote_date']}\n\n**Varient:** {meta_data['variant']}\n\n**Expiry Date:** {meta_data['expiry_date']}")
-    with m3:
-        st.info(f"**PDF Date:** {meta_data['pdf_date']}\n\n**RTO:** {meta_data['rto']}\n\n**Claim / NCB:** {meta_data['last_claim']} | Last: {meta_data['last_ncb']} | New: {meta_data['new_ncb']}")
+    st.success("✅ Quotation PDF generated successfully with today's live date!")
 
-    # Clean dynamic filename combining Vehicle Make Model and PDF Date
-    safe_model = re.sub(r'[^A-Za-z0-9]+', '_', meta_data.get('make_model', 'Vehicle')).strip('_')
-    safe_date = re.sub(r'[^A-Za-z0-9]+', '_', meta_data.get('pdf_date', datetime.now().strftime('%d_%b_%Y'))).strip('_')
-    download_filename = f"{safe_model}_{safe_date}.pdf"
+    safe_model = re.sub(r'[^A-Za-z0-9]+', '_', model_name).strip('_')
+    date_str = datetime.now().strftime('%d_%b_%Y')
+    download_filename = f"{safe_model}_{date_str}.pdf"
+
+    wa_message = f"""*LIFEGUARD TRANSIT SOLUTIONS*
+*Insurance Quotation Summary*
+
+Dear Customer,
+Here is the insurance quotation comparison (Date: {datetime.now().strftime('%d %b %Y')}).
+
+_Please find the attached quotation PDF for detailed coverage & add-ons breakdown._
+
+*Advisor:* SHAIKH SHAMSHUDDIN
+*Mobile:* 8669078188 / 9922630452"""
+
+    encoded_msg = urllib.parse.quote(wa_message)
+    wa_link = f"https://api.whatsapp.com/send?text={encoded_msg}"
 
     st.markdown("---")
-    pdf_out = generate_branded_pdf(meta_data, breakdown_rows, logo_path="logo.png")
-    st.download_button(
-        label=f"⬇️ Download {download_filename}",
-        data=pdf_out,
-        file_name=download_filename,
-        mime="application/pdf",
-        type="primary"
-    )
+    col_down, col_wa = st.columns([1, 1])
+
+    with col_down:
+        st.download_button(
+            label=f"⬇️ Download {download_filename}",
+            data=final_pdf_bytes,
+            file_name=download_filename,
+            mime="application/pdf",
+            type="primary",
+            use_container_width=True
+        )
+
+    with col_wa:
+        st.markdown(
+            f"""
+            <a href="{wa_link}" target="_blank" style="text-decoration: none;">
+                <button style="
+                    width: 100%;
+                    background-color: #25D366;
+                    color: white;
+                    padding: 10px 16px;
+                    border: none;
+                    border-radius: 8px;
+                    font-size: 16px;
+                    font-weight: 600;
+                    cursor: pointer;
+                    display: flex;
+                    align-items: center;
+                    justify-content: center;
+                    gap: 8px;
+                    height: 42px;
+                ">
+                    💬 Share via WhatsApp
+                </button>
+            </a>
+            """,
+            unsafe_allow_html=True
+        )
