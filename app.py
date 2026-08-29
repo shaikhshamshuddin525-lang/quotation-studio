@@ -2,6 +2,7 @@ import os
 import re
 import io
 import urllib.parse
+import urllib.request
 import fitz  # PyMuPDF
 import pdfplumber
 import streamlit as st
@@ -18,23 +19,58 @@ from reportlab.pdfbase.ttfonts import TTFont
 FONT_REG = "Helvetica"
 FONT_BOLD = "Helvetica-Bold"
 
-for reg_path, bold_path in [
-    (r"C:\Windows\Fonts\segoeui.ttf", r"C:\Windows\Fonts\segoeuib.ttf"),
-    (r"C:\Windows\Fonts\arial.ttf", r"C:\Windows\Fonts\arialbd.ttf"),
-    (r"C:\Windows\Fonts\calibri.ttf", r"C:\Windows\Fonts\calibrib.ttf"),
-]:
-    if os.path.exists(reg_path):
-        try:
-            pdfmetrics.registerFont(TTFont("CustomFont", reg_path))
-            FONT_REG = "CustomFont"
-            if os.path.exists(bold_path):
-                pdfmetrics.registerFont(TTFont("CustomFont-Bold", bold_path))
-                FONT_BOLD = "CustomFont-Bold"
-            else:
-                FONT_BOLD = "CustomFont"
-            break
-        except Exception:
-            pass
+FONT_DIR = os.path.dirname(os.path.abspath(__file__))
+REG_PATH = os.path.join(FONT_DIR, "NotoSans-Regular.ttf")
+BOLD_PATH = os.path.join(FONT_DIR, "NotoSans-Bold.ttf")
+
+# Auto-download Google Noto Sans TTF if not present so ₹ renders on Streamlit Cloud & Windows
+if not os.path.exists(REG_PATH):
+    try:
+        urllib.request.urlretrieve(
+            "https://raw.githubusercontent.com/googlefonts/noto-fonts/main/hinted/ttf/NotoSans/NotoSans-Regular.ttf",
+            REG_PATH
+        )
+    except Exception:
+        pass
+
+if not os.path.exists(BOLD_PATH):
+    try:
+        urllib.request.urlretrieve(
+            "https://raw.githubusercontent.com/googlefonts/noto-fonts/main/hinted/ttf/NotoSans/NotoSans-Bold.ttf",
+            BOLD_PATH
+        )
+    except Exception:
+        pass
+
+if os.path.exists(REG_PATH):
+    try:
+        pdfmetrics.registerFont(TTFont("CustomFont", REG_PATH))
+        FONT_REG = "CustomFont"
+        if os.path.exists(BOLD_PATH):
+            pdfmetrics.registerFont(TTFont("CustomFont-Bold", BOLD_PATH))
+            FONT_BOLD = "CustomFont-Bold"
+        else:
+            FONT_BOLD = "CustomFont"
+    except Exception:
+        pass
+else:
+    # Fallback to local Windows fonts
+    for w_reg, w_bold in [
+        (r"C:\Windows\Fonts\segoeui.ttf", r"C:\Windows\Fonts\segoeuib.ttf"),
+        (r"C:\Windows\Fonts\arial.ttf", r"C:\Windows\Fonts\arialbd.ttf"),
+    ]:
+        if os.path.exists(w_reg):
+            try:
+                pdfmetrics.registerFont(TTFont("CustomFont", w_reg))
+                FONT_REG = "CustomFont"
+                if os.path.exists(w_bold):
+                    pdfmetrics.registerFont(TTFont("CustomFont-Bold", w_bold))
+                    FONT_BOLD = "CustomFont-Bold"
+                else:
+                    FONT_BOLD = "CustomFont"
+                break
+            except Exception:
+                pass
 
 # ----------------- DYNAMIC BREAKUP PARSER -----------------
 def extract_table_and_model(pdf_bytes):
@@ -45,7 +81,6 @@ def extract_table_and_model(pdf_bytes):
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     full_text = "\n".join([page.get_text("text") for page in doc])
     
-    # Extract model name strictly for filename
     m_model = re.search(r'Make\s*(?:&|and)?\s*Model\s*[:\-\s]*([^|\n\r]+?)(?=\s*\||\s*Fuel|\s*\n|$)', full_text, re.I)
     if m_model and len(m_model.group(1).strip()) > 1:
         model_name = m_model.group(1).strip()
@@ -90,11 +125,11 @@ def extract_table_and_model(pdf_bytes):
                             if not first_cell.startswith("  •"):
                                 clean_row[0] = "  • " + first_cell.lstrip("•- ")
 
-                        # Format rupee symbols
+                        # Format Rupee symbols with ₹
                         formatted_cells = []
                         for idx, cell in enumerate(clean_row):
-                            if idx > 0 and cell and cell != "N/A" and not cell.startswith("₹"):
-                                val = cell.replace("Rs.", "").replace("Rs", "").strip()
+                            if idx > 0 and cell and cell != "N/A":
+                                val = cell.replace("₹", "").replace("Rs.", "").replace("Rs", "").strip()
                                 if val.startswith("-"):
                                     formatted_cells.append(f"- ₹{val.lstrip('- ').strip()}")
                                 elif any(char.isdigit() for char in val):
@@ -108,7 +143,7 @@ def extract_table_and_model(pdf_bytes):
     except Exception:
         pass
 
-    # Fallback rows if dynamic table extraction needs standard structure
+    # Fallback standard rows with ₹
     if not table_rows:
         headers = ["Coverage / Premium Breakdown", "SBI General", "Future Generali", "Go Digit"]
         table_rows = [
@@ -159,7 +194,7 @@ def generate_clean_pdf(headers, rows, logo_path="logo.png"):
         fontName=FONT_BOLD,
         fontSize=10.5,
         leading=13,
-        alignment=2,  # Right aligned
+        alignment=2,
         textColor=colors.HexColor("#222222")
     )
     date_paragraph = Paragraph(f"<b>Date :</b> {live_date_str}", date_style)
@@ -180,7 +215,7 @@ def generate_clean_pdf(headers, rows, logo_path="logo.png"):
     story.append(header_tbl)
     story.append(Spacer(1, 10))
 
-    # 2. Main Comparison Table (Starts Directly Under Header)
+    # 2. Main Comparison Table
     num_cols = len(headers)
     if num_cols == 4:
         col_widths = [3.08*inch, 1.64*inch, 1.64*inch, 1.64*inch]
@@ -289,7 +324,7 @@ if uploaded_pdf:
         model_name, headers, table_rows = extract_table_and_model(uploaded_pdf.getvalue())
         final_pdf_bytes = generate_clean_pdf(headers, table_rows, logo_path="logo.png")
 
-    st.success("✅ Quotation PDF generated successfully with today's live date!")
+    st.success("✅ Quotation PDF generated successfully with ₹ symbol!")
 
     safe_model = re.sub(r'[^A-Za-z0-9]+', '_', model_name).strip('_')
     date_str = datetime.now().strftime('%d_%b_%Y')
